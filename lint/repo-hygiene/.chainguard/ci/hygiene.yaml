@@ -1,0 +1,96 @@
+# Drop-in repository hygiene checks for any repository. No language-specific setup needed.
+# All checks are advisory: they report findings as annotations but never block a merge.
+# Remove `advisory: true` from a check once your repo is clean and you want it to gate PRs.
+version: 1
+environment:
+  packages: [bash, busybox, git, py3-codespell]
+
+checks:
+  basics:
+    description: >-
+      Leftover merge conflict markers, large files added by the pull request, scripts
+      with a shebang that aren't executable, and files with Windows (CRLF) line endings.
+    shell: bash
+    script: |
+      set -o pipefail
+      max_mib=5
+      : > /var/tmp/findings
+      # Conflict markers git leaves in a file after a merge it couldn't finish.
+      git grep -nIE '^(<<<<<<<|>>>>>>>)( |$)' -- . | while IFS=: read -r f l _; do
+        echo "error|$f|$l|conflict-marker|Leftover merge conflict marker"
+      done >> /var/tmp/findings
+      # Files this pull request adds that are bigger than $max_mib MiB. Without a
+      # base revision to compare with, every tracked file is checked.
+      if [ -n "${CHAINGUARD_BASE_REVISION:-}" ] &&
+         git diff --name-only --diff-filter=A -z "$CHAINGUARD_BASE_REVISION" HEAD > /var/tmp/added 2>/dev/null; then
+        :
+      else
+        git ls-files -z > /var/tmp/added
+      fi
+      while IFS= read -r -d '' f; do
+        [ -f "$f" ] || continue
+        size=$(stat -c %s "$f")
+        if [ "$size" -gt $((max_mib * 1024 * 1024)) ]; then
+          mib=$(awk -v s="$size" 'BEGIN { printf "%.1f", s / 1048576 }')
+          echo "warning|$f||large-file|$mib MiB file. Consider Git LFS, or keep it out of the repository."
+        fi
+      done < /var/tmp/added >> /var/tmp/findings
+      # Tracked files that start with #! but don't have the executable bit.
+      git ls-files -s -z | while IFS= read -r -d '' entry; do
+        mode=${entry%% *}; f=${entry#*$'\t'}
+        [ "$mode" = 100644 ] && [ -f "$f" ] || continue
+        if [ "$(head -c 2 "$f")" = '#!' ]; then
+          echo "warning|$f|1|not-executable|Starts with #! but isn't executable. Run: git update-index --chmod=+x $f"
+        fi
+      done >> /var/tmp/findings
+      # CRLF line endings, except in files that Windows tools expect to have them.
+      git ls-files --eol | awk '$1 ~ /^i\/(crlf|mixed)$/' | sed 's/^[^\t]*\t//' |
+        grep -viE '\.(bat|cmd|ps1|sln|vcxproj)$' | while IFS= read -r f; do
+          echo "warning|$f||crlf|Windows (CRLF) line endings. Add a .gitattributes rule or convert the file to LF."
+        done >> /var/tmp/findings
+
+      n=$(wc -l < /var/tmp/findings)
+      [ "$n" -gt 50 ] && echo "All findings:" && sed 's/|/ /g' /var/tmp/findings
+      # Checks shows at most 50 annotations per check.
+      head -n 50 /var/tmp/findings | while IFS='|' read -r level f l rule msg; do
+        echo "::$level file=$f${l:+,line=$l},title=$rule::$msg"
+      done
+      echo "::sandbox-summary::"
+      echo "### Repository hygiene: $n finding(s)"
+      cut -d'|' -f4 /var/tmp/findings | sort | uniq -c | while read -r c rule; do echo "- $c × $rule"; done
+      [ "$n" -gt 50 ] && echo "The first 50 are shown as annotations. The full list is in the log."
+      echo "::end-sandbox-summary::"
+      [ "$n" -eq 0 ]
+    advisory: true
+    timeout: 5m
+
+  spelling:
+    description: >-
+      Common misspellings in code, comments and docs, using codespell. Add words it
+      shouldn't flag to a .codespellrc file.
+    shell: bash
+    script: |
+      set -o pipefail
+      # Tracked text files only, without lockfiles and other generated files.
+      git ls-files -z -- . ':!:*.lock' ':!:*-lock.json' ':!:*-lock.yaml' ':!:go.sum' ':!:*.svg' ':!:*.min.*' > /var/tmp/files
+      if [ ! -s /var/tmp/files ]; then
+        echo "::sandbox-summary::"; echo "### Spelling: Skipped, no files to check"; echo "::end-sandbox-summary::"
+        exit 0
+      fi
+      # Output lines look like: path:line: wrong ==> right
+      rc=0
+      xargs -0 codespell --quiet-level 2 < /var/tmp/files > /var/tmp/codespell.txt || rc=$?
+      # codespell exits 65 when it finds misspellings, which xargs reports as 123.
+      if [ "$rc" -ne 0 ] && [ "$rc" -ne 65 ] && [ "$rc" -ne 123 ]; then cat /var/tmp/codespell.txt; echo "codespell failed (exit $rc)"; exit "$rc"; fi
+      # Keep only finding lines. codespell also prints the config files it used.
+      grep -E '^[^:]+:[0-9]+: ' /var/tmp/codespell.txt > /var/tmp/spelling.txt || true
+      n=$(wc -l < /var/tmp/spelling.txt)
+      [ "$n" -gt 50 ] && echo "All findings:" && cat /var/tmp/spelling.txt
+      head -n 50 /var/tmp/spelling.txt | sed -E 's|^(\./)?([^:]+):([0-9]+): (.*)$|::warning file=\2,line=\3,title=spelling::\4|'
+      echo "::sandbox-summary::"
+      echo "### Spelling: $n possible misspelling(s)"
+      [ "$n" -gt 50 ] && echo "The first 50 are shown as annotations. The full list is in the log."
+      echo "::end-sandbox-summary::"
+      [ "$n" -eq 0 ]
+    advisory: true
+    timeout: 5m
