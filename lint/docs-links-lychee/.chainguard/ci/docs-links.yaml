@@ -1,0 +1,43 @@
+# Drop-in check for broken links between Markdown files, for any repository.
+# Only links inside the repository are checked, so it needs no network access.
+# The check is advisory: it reports broken links as annotations but never blocks a merge.
+# Remove `advisory: true` once your repo is clean and you want it to gate PRs.
+version: 1
+environment:
+  packages: [bash, busybox, git, jq, lychee]
+
+checks:
+  links:
+    description: >-
+      Broken relative links and anchors in Markdown files, such as a link to a file
+      that was moved or a heading that was renamed, using lychee.
+    shell: bash
+    script: |
+      set -o pipefail
+      mapfile -d '' files < <(git ls-files -z -- '*.md' '*.markdown')
+      if [ "${#files[@]}" -eq 0 ]; then
+        echo "::sandbox-summary::"; echo "### Docs links: Skipped, no Markdown files found"; echo "::end-sandbox-summary::"
+        exit 0
+      fi
+      # --offline skips links to websites. --include-fragments also checks #anchors.
+      # --root-dir resolves links that start with /, from the repository root.
+      rc=0
+      lychee --offline --include-fragments --no-progress --root-dir "$PWD" \
+        --format json --output /var/tmp/lychee.json "${files[@]}" || rc=$?
+      # 2 means it found broken links. Anything else besides 0 means lychee itself failed.
+      if [ "$rc" -ne 0 ] && [ "$rc" -ne 2 ]; then echo "lychee failed (exit $rc)"; exit "$rc"; fi
+      jq -r --arg root "file://$PWD/" '.error_map | to_entries[] | .key as $f | .value[] |
+        "::warning file=\($f)\(if .span.line then ",line=\(.span.line)" else "" end),title=broken link::\(.url | ltrimstr($root)): \(.status.text)"' \
+        /var/tmp/lychee.json > /var/tmp/annotations
+      n=$(wc -l < /var/tmp/annotations)
+      [ "$n" -gt 50 ] && echo "All findings:" && cat /var/tmp/annotations
+      # Checks shows at most 50 annotations per check.
+      head -n 50 /var/tmp/annotations
+      echo "::sandbox-summary::"
+      echo "### Docs links: $n broken link(s) in ${#files[@]} Markdown file(s)"
+      jq -r '.error_map | to_entries[] | "- \(.key): \(.value | length)"' /var/tmp/lychee.json
+      [ "$n" -gt 50 ] && echo "The first 50 are shown as annotations. The full list is in the log."
+      echo "::end-sandbox-summary::"
+      [ "$n" -eq 0 ]
+    advisory: true
+    timeout: 5m
