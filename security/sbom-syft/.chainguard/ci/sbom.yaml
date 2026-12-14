@@ -1,0 +1,54 @@
+# Drop-in SBOM (software bill of materials) for any repository, generated with syft.
+# It lists the packages your lockfiles and manifests name, with their versions and licenses.
+# The SBOM is printed to the check's log and passed on as an output named `sbom`,
+# so another check in the same run can read it. See the README.
+version: 1
+environment:
+  packages: [bash, busybox, jq, syft]
+
+checks:
+  sbom:
+    description: >-
+      Generate an SPDX SBOM of the repository's dependencies with syft, and summarize
+      the packages and licenses it found.
+    shell: bash
+    script: |
+      set -o pipefail
+      export SYFT_CHECK_FOR_APP_UPDATE=false
+      mkdir -p sbom-out
+      syft scan dir:. --quiet --exclude './sbom-out/**' \
+        -o spdx-json=sbom-out/sbom.spdx.json -o syft-json=/var/tmp/syft.json || { echo "syft failed"; exit 1; }
+      n=$(jq '.artifacts | length' /var/tmp/syft.json)
+      echo "SPDX SBOM:"
+      cat sbom-out/sbom.spdx.json
+      echo
+      echo "::sandbox-summary::"
+      echo "### SBOM: $n package(s)"
+      if [ "$n" -eq 0 ]; then
+        echo "syft found no packages. It reads lockfiles and manifests such as package-lock.json, go.mod, requirements.txt and Cargo.lock."
+      else
+        echo
+        echo "| Ecosystem | Packages |"
+        echo "|---|---|"
+        jq -r '.artifacts | group_by(.type)[] | "| \(.[0].type) | \(length) |"' /var/tmp/syft.json
+        echo
+        echo "<details><summary>Licenses</summary>"
+        echo
+        jq -r '.artifacts | map(.licenses | if length == 0 then ["unknown"] else map(.value) end) | flatten
+          | group_by(.) | sort_by(-length)[] | "- \(.[0]): \(length)"' /var/tmp/syft.json
+        echo
+        echo "</details>"
+        echo
+        echo "<details><summary>Packages</summary>"
+        echo
+        jq -r '.artifacts | sort_by(.type, .name)[] | "- \(.type): \(.name) \(.version)"' /var/tmp/syft.json | head -n 500
+        [ "$n" -gt 500 ] && echo "- … and $((n - 500)) more. The full SBOM is in the log."
+        echo
+        echo "</details>"
+      fi
+      echo "::end-sandbox-summary::"
+    advisory: true
+    timeout: 10m
+    outputs:
+      sbom:
+        path: sbom-out
