@@ -1,0 +1,49 @@
+# Drop-in infrastructure-as-code scan for any repository. Repositories without
+# Terraform, Kubernetes, Helm, CloudFormation, Azure ARM or Ansible files pass with no findings.
+# The check is advisory: it reports findings as annotations but never blocks a merge.
+# Remove `advisory: true` once your repo is clean and you want it to gate PRs.
+version: 1
+environment:
+  packages: [bash, busybox, jq, trivy]
+
+checks:
+  misconfig:
+    description: >-
+      Insecure infrastructure settings, such as public storage buckets, open security
+      groups and privileged Kubernetes pods, using Trivy's built-in checks.
+    shell: bash
+    script: |
+      set -o pipefail
+      # Lower to LOW to see every finding. LOW findings are mostly best-practice advice.
+      severity=MEDIUM,HIGH,CRITICAL
+      # Dockerfiles are left out here. lint/dockerfile-trivy covers them.
+      # --skip-check-update uses the checks built into trivy, so no network access is needed.
+      trivy config --skip-check-update --quiet --severity "$severity" \
+        --misconfig-scanners terraform,terraformplan-json,terraformplan-snapshot,cloudformation,kubernetes,helm,azure-arm,ansible \
+        --cache-dir /var/tmp/trivy-cache --format json --output /var/tmp/trivy.json . || { echo "trivy failed"; exit 1; }
+      jq -r '.Results[]? | .Target as $f | .Misconfigurations[]? |
+        "::\(if .Severity == "HIGH" or .Severity == "CRITICAL" then "error" else "warning" end) file=\($f)\(if .CauseMetadata.StartLine then ",line=\(.CauseMetadata.StartLine)" else "" end),title=\(.ID) \(.Severity)::\(.Title | rtrimstr(".")). \(.Resolution)"' \
+        /var/tmp/trivy.json > /var/tmp/annotations
+      n=$(wc -l < /var/tmp/annotations)
+      files=$(jq '[.Results[]? | .Target] | unique | length' /var/tmp/trivy.json)
+      [ "$n" -gt 50 ] && echo "All findings:" && cat /var/tmp/annotations
+      # Checks shows at most 50 annotations per check.
+      head -n 50 /var/tmp/annotations
+      echo "::sandbox-summary::"
+      echo "### Infrastructure-as-code scan: $n finding(s), $files file(s) scanned"
+      echo "Severities reported: $severity"
+      echo
+      jq -r '[.Results[]? | .Misconfigurations[]?] | group_by(.Severity)[] | "- \(length) × \(.[0].Severity)"' /var/tmp/trivy.json
+      if [ "$n" -gt 0 ]; then
+        echo
+        echo "<details><summary>Findings by file</summary>"
+        echo
+        jq -r '.Results[]? | select(.Misconfigurations) | "- \(.Target): \(.Misconfigurations | length)"' /var/tmp/trivy.json
+        echo
+        echo "</details>"
+      fi
+      [ "$n" -gt 50 ] && echo "The first 50 are shown as annotations. The full list is in the log."
+      echo "::end-sandbox-summary::"
+      [ "$n" -eq 0 ]
+    advisory: true
+    timeout: 15m
