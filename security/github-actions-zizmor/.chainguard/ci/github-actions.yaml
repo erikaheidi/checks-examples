@@ -1,0 +1,66 @@
+# Drop-in checks for GitHub Actions workflows. Repositories without workflows skip them.
+# All checks are advisory: they report findings as annotations but never block a merge.
+# Remove `advisory: true` from a check once your repo is clean and you want it to gate PRs.
+version: 1
+environment:
+  packages: [bash, busybox, git, jq, zizmor, actionlint]
+
+checks:
+  zizmor:
+    description: >-
+      Security problems in GitHub Actions workflows and actions, such as template
+      injection, unpinned actions, dangerous triggers and overly broad permissions.
+    shell: bash
+    script: |
+      set -o pipefail
+      if [ -z "$(git ls-files -- '.github/workflows/*.yml' '.github/workflows/*.yaml' '*action.yml' '*action.yaml')" ]; then
+        echo "::sandbox-summary::"; echo "### zizmor: Skipped, no GitHub Actions workflows or actions found"; echo "::end-sandbox-summary::"
+        exit 0
+      fi
+      # --offline skips the audits that call the GitHub API, so no token or network access is needed.
+      zizmor --offline --no-exit-codes --format json . > /var/tmp/zizmor.json || { echo "zizmor failed"; exit 1; }
+      # zizmor counts rows from 0. Annotations count lines from 1.
+      jq -r '.[] | . as $f | ($f.locations | map(select(.symbolic.kind == "Primary"))[0] // $f.locations[0]) as $loc |
+        "::\(if $f.determinations.severity == "High" then "error" else "warning" end) file=\($loc.symbolic.key.Local.given_path // $loc.symbolic.key.Local.verbatim_path | ltrimstr("./")),line=\($loc.concrete.location.start_point.row + 1),title=\($f.ident) (\($f.determinations.severity))::\($f.desc): \($loc.symbolic.annotation)"' \
+        /var/tmp/zizmor.json > /var/tmp/annotations
+      n=$(wc -l < /var/tmp/annotations)
+      [ "$n" -gt 50 ] && echo "All findings:" && cat /var/tmp/annotations
+      # Checks shows at most 50 annotations per check.
+      head -n 50 /var/tmp/annotations
+      echo "::sandbox-summary::"
+      echo "### zizmor: $n finding(s)"
+      jq -r 'group_by(.ident)[] | "- \(length) × \(.[0].ident) (\(.[0].determinations.severity))"' /var/tmp/zizmor.json
+      [ "$n" -gt 50 ] && echo "The first 50 are shown as annotations. The full list is in the log."
+      echo "::end-sandbox-summary::"
+      [ "$n" -eq 0 ]
+    advisory: true
+    timeout: 10m
+
+  actionlint:
+    description: >-
+      Mistakes in GitHub Actions workflows, such as invalid YAML, undefined expressions,
+      wrong action inputs and bad cron syntax, using actionlint.
+    shell: bash
+    script: |
+      set -o pipefail
+      if [ -z "$(git ls-files -- '.github/workflows/*.yml' '.github/workflows/*.yaml')" ]; then
+        echo "::sandbox-summary::"; echo "### actionlint: Skipped, no GitHub Actions workflows found"; echo "::end-sandbox-summary::"
+        exit 0
+      fi
+      rc=0
+      actionlint -no-color -format '{{range $err := .}}::error file={{$err.Filepath}},line={{$err.Line}},title=actionlint {{$err.Kind}}::{{$err.Message}}\n{{end}}' \
+        > /var/tmp/annotations || rc=$?
+      # 1 means it found problems. Anything else means actionlint itself failed.
+      if [ "$rc" -gt 1 ]; then cat /var/tmp/annotations; echo "actionlint failed (exit $rc)"; exit "$rc"; fi
+      n=$(grep -c '^::error' /var/tmp/annotations || true)
+      [ "$n" -gt 50 ] && echo "All findings:" && cat /var/tmp/annotations
+      # Checks shows at most 50 annotations per check.
+      head -n 50 /var/tmp/annotations
+      echo "::sandbox-summary::"
+      echo "### actionlint: $n problem(s)"
+      sed -nE 's/^::error [^:]*title=actionlint ([^:]+)::.*/\1/p' /var/tmp/annotations | sort | uniq -c | while read -r c kind; do echo "- $c × $kind"; done
+      [ "$n" -gt 50 ] && echo "The first 50 are shown as annotations. The full list is in the log."
+      echo "::end-sandbox-summary::"
+      [ "$n" -eq 0 ]
+    advisory: true
+    timeout: 5m
