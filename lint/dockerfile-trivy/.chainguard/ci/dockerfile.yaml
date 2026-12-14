@@ -1,0 +1,87 @@
+# Drop-in Dockerfile checks for any repository. Repositories without a Dockerfile skip them.
+# All checks are advisory: they report findings as annotations but never block a merge.
+# Remove `advisory: true` from a check once your repo is clean and you want it to gate PRs.
+version: 1
+environment:
+  packages: [bash, busybox, git, jq, trivy]
+
+checks:
+  lint:
+    description: >-
+      Dockerfile best practices, such as running as root, missing --no-install-recommends
+      and :latest tags, using Trivy's built-in Dockerfile checks.
+    shell: bash
+    script: |
+      set -o pipefail
+      if [ -z "$(git ls-files -- '*Dockerfile' '*Dockerfile.*' '*Containerfile' '*Containerfile.*' '*.dockerfile' ':!:*.md')" ]; then
+        echo "::sandbox-summary::"; echo "### Dockerfile lint: Skipped, no Dockerfile found"; echo "::end-sandbox-summary::"
+        exit 0
+      fi
+      # --skip-check-update uses the checks built into trivy, so no network access is needed.
+      trivy config --misconfig-scanners dockerfile --skip-check-update --quiet \
+        --cache-dir /var/tmp/trivy-cache --format json --output /var/tmp/trivy.json . || { echo "trivy failed"; exit 1; }
+      jq -r '.Results[]? | .Target as $f | .Misconfigurations[]? |
+        "::warning file=\($f)\(if .CauseMetadata.StartLine then ",line=\(.CauseMetadata.StartLine)" else "" end),title=\(.ID) \(.Severity)::\(.Title | rtrimstr(".")). \(.Resolution)"' \
+        /var/tmp/trivy.json > /var/tmp/annotations
+      n=$(wc -l < /var/tmp/annotations)
+      [ "$n" -gt 50 ] && echo "All findings:" && cat /var/tmp/annotations
+      # Checks shows at most 50 annotations per check.
+      head -n 50 /var/tmp/annotations
+      echo "::sandbox-summary::"
+      echo "### Dockerfile lint: $n finding(s)"
+      jq -r '[.Results[]? | .Misconfigurations[]?] | group_by(.Severity)[] | "- \(length) × \(.[0].Severity)"' /var/tmp/trivy.json
+      [ "$n" -gt 50 ] && echo "The first 50 are shown as annotations. The full list is in the log."
+      echo "::end-sandbox-summary::"
+      [ "$n" -eq 0 ]
+    advisory: true
+    timeout: 10m
+
+  base-images:
+    description: >-
+      Base images in FROM lines that aren't pinned to a digest, or that don't come from
+      Chainguard (cgr.dev).
+    shell: bash
+    script: |
+      set -o pipefail
+      git ls-files -z -- '*Dockerfile' '*Dockerfile.*' '*Containerfile' '*Containerfile.*' '*.dockerfile' ':!:*.md' > /var/tmp/files
+      if [ ! -s /var/tmp/files ]; then
+        echo "::sandbox-summary::"; echo "### Base images: Skipped, no Dockerfile found"; echo "::end-sandbox-summary::"
+        exit 0
+      fi
+      # Print file|line|image for each FROM line. Skip scratch, earlier build stages
+      # (FROM build) and images set by a build argument (FROM $BASE).
+      xargs -0 awk '
+        FNR == 1 { delete stages }
+        toupper($1) == "FROM" {
+          i = 2; while ($i ~ /^--/) i++
+          img = $i
+          if (tolower($(i+1)) == "as") stages[tolower($(i+2))] = 1
+          if (img == "scratch" || img ~ /\$/ || (tolower(img) in stages)) next
+          print FILENAME "|" FNR "|" img
+        }' < /var/tmp/files > /var/tmp/images
+      : > /var/tmp/findings
+      while IFS='|' read -r f l img; do
+        case "$img" in *@sha256:*) ;; *)
+          echo "warning|$f|$l|unpinned|$img isn't pinned to a digest, so a rebuild can pull a different image. Use $img@sha256:<digest>." ;;
+        esac
+        case "$img" in cgr.dev/*) ;; *)
+          echo "notice|$f|$l|not-chainguard|$img doesn't come from cgr.dev. Chainguard Containers are minimal images with few or no known CVEs." ;;
+        esac
+      done < /var/tmp/images >> /var/tmp/findings
+      n=$(wc -l < /var/tmp/findings)
+      [ "$n" -gt 50 ] && echo "All findings:" && sed 's/|/ /g' /var/tmp/findings
+      # Checks shows at most 50 annotations per check.
+      head -n 50 /var/tmp/findings | while IFS='|' read -r level f l rule msg; do
+        echo "::$level file=$f,line=$l,title=$rule::$msg"
+      done
+      echo "::sandbox-summary::"
+      echo "### Base images: $(wc -l < /var/tmp/images) image(s), $n finding(s)"
+      echo
+      echo "| File | Line | Image |"
+      echo "|---|---|---|"
+      sed 's/|/ | /g; s/^/| /; s/$/ |/' /var/tmp/images
+      [ "$n" -gt 50 ] && echo "The first 50 are shown as annotations. The full list is in the log."
+      echo "::end-sandbox-summary::"
+      [ "$n" -eq 0 ]
+    advisory: true
+    timeout: 5m
